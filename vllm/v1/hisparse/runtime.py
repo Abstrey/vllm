@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import time
+from contextvars import ContextVar
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeAlias
@@ -40,6 +41,9 @@ HiSparseTopKResult: TypeAlias = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 # trtllm-gen sparse MLA reads up to ~250 rows from the start of its KV cache
 # whatever the cache's size: https://github.com/flashinfer-ai/flashinfer/issues/6484
 _MIN_STAGED_PREFILL_KV_ROWS = 256
+
+
+_resident_target_graph = ContextVar("hisparse_resident_target_graph", default=False)
 
 
 def is_hisparse_decode_batch(attn_metadata: Any | None) -> bool:
@@ -1049,6 +1053,23 @@ class HiSparseRuntime:
         hot = self.hot
         assert hot.block_size == block_size
         assert hot.attention_block_stride == group.leader.hot.attention_block_stride
+
+        if _resident_target_graph.get():
+            # All target layers execute on the compute stream. The leader
+            # produces compact indices once, followers only read its slice.
+            if (block_size != 128 or logical_topk_indices.shape[1] != 2048
+                    or return_valid_counts or attention_indices_out is not None
+                    or valid_counts_out is not None or resident.block_table is None
+                    or self._swap_staged):
+                raise RuntimeError("unsupported resident graph geometry or stale swap")
+            if self.is_group_leader:
+                self._resolve_residency(
+                    resident=resident, req_id_per_token=req_id_per_token,
+                    num_valid_rows=num_valid_rows, block_table=block_table,
+                    topk_indices=logical_topk_indices, block_size=block_size,
+                    shared_rows=shared_rows,
+                )
+            return group.shared_topk.physical_topk_indices[shared_rows]
 
         if self.is_group_leader:
             self._resolve_and_stage_group(

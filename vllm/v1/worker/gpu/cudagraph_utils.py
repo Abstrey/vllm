@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
 import itertools
+import os
 from collections import defaultdict
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from contextlib import ExitStack
@@ -35,7 +36,7 @@ from vllm.distributed.parallel_state import (
     graph_capture,
     is_global_first_rank,
 )
-from vllm.forward_context import BatchDescriptor, set_forward_context
+from vllm.forward_context import BatchDescriptor, get_forward_context, set_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import requires_raw_input_tokens
 from vllm.model_executor.offloader.base import get_offloader
@@ -67,6 +68,15 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def dual33_enabled() -> bool:
+    """Use the same opt-in for capturing and replaying resident twins."""
+    return os.environ.get("VLLM_HISPARSE_DUAL33") == "1"
+
+
+def dual33_audit_enabled() -> bool:
+    return os.environ.get("VLLM_HISPARSE_DUAL33_AUDIT") == "1"
+
+
 class AttentionState(NamedTuple):
     attn_metadata: dict[str, Any] | None
     slot_mappings: dict[str, torch.Tensor]
@@ -88,6 +98,7 @@ class BatchExecutionDescriptor:
     num_active_loras: int = 0
     # Number of microbatches the batch is split into (DBO). 1 means no splitting.
     num_ubatches: int = 1
+    resident_only: bool = False
 
 
 def make_cudagraph_stats(
@@ -492,6 +503,17 @@ class CudaGraphManager:
                     descs = descs[: self._max_full_descs_to_capture]
                 if is_global_first_rank():
                     descs = tqdm(descs, desc=f"{progress_bar_desc} ({mode.name})")
+                if (dual33_enabled()
+                        and mode == CUDAGraphMode.FULL and self._max_full_descs_to_capture is None
+                        and type(self).__name__ == "ModelAclGraphManager"
+                        and self.dp_size == 8 and not self.use_breakable_cg):
+                    # Keep dispatch candidates unchanged. Insert the fast twin
+                    # directly after the normal graph with the same shape.
+                    descs = (d for item in descs for d in (
+                        (item, replace(item, resident_only=True))
+                        if item.num_tokens in (6, 12, 18, 24, 30, 36, 42, 48)
+                        and item.num_ubatches == 1 and not item.num_active_loras
+                        else (item,)))
                 for desc in descs:
                     # Prepare inputs and get forward function
                     forward_fn = create_forward_fn(desc)
@@ -860,12 +882,27 @@ class ModelCudaGraphManager(CudaGraphManager):
                     batch_descriptor=batch_descriptor,
                     is_padding=is_padding,
                 ):
+                    counts = None
+                    if cg_mode == CUDAGraphMode.FULL and dual33_audit_enabled():
+                        counts = get_forward_context()._dual33_route_counts = {}
                     if cg_mode == CUDAGraphMode.PIECEWISE:
                         # PIECEWISE graph (compiled PW or breakable, chosen inside
                         # run_pw_graph).
                         model_output = self.run_pw_graph(model, model_inputs)
                     else:
-                        model_output = model(**model_inputs)
+                        if desc.resident_only:
+                            from vllm.v1.hisparse.runtime import _resident_target_graph
+                            marker = _resident_target_graph.set(True)
+                            try:
+                                model_output = model(**model_inputs)
+                            finally:
+                                _resident_target_graph.reset(marker)
+                        else:
+                            model_output = model(**model_inputs)
+                    if counts is not None:
+                        if not hasattr(self, "_dual33_captured_routes"):
+                            self._dual33_captured_routes = {}
+                        self._dual33_captured_routes[desc] = counts
 
                 if cg_mode == CUDAGraphMode.PIECEWISE:
                     # PW CUDA graph (compiled or breakable) internally handles the

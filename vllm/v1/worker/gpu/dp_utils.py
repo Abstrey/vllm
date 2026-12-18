@@ -10,7 +10,7 @@ import torch.distributed as dist
 from vllm.config import ParallelConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.fault_tolerance import ft_tp_barrier_required
-from vllm.distributed.parallel_state import get_dp_group, get_tp_group
+from vllm.distributed.parallel_state import get_dp_group, get_tp_group, get_world_group
 from vllm.v1.worker.dp_utils import should_skip_dp_coordination
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
@@ -44,6 +44,118 @@ class DPSyncState:
     # Whether every rank's scheduler found that none of its requests can use this
     # step's drafts, so all ranks skip drafting together.
     skip_drafts: bool = False
+    all_resident: bool = False
+    # A different manager cannot reuse the target's graph availability proof.
+    world_graph_consensus: bool = False
+
+
+def _resident_graph_key(desc: BatchExecutionDescriptor) -> int:
+    """Encode the exact supported FULL descriptor; zero vetoes resident replay."""
+    if (
+        desc.cg_mode != CUDAGraphMode.FULL
+        or desc.num_tokens not in (6, 12, 18, 24, 30, 36, 42, 48)
+        or desc.num_active_loras != 0
+        or desc.num_ubatches != 1
+        or desc.resident_only
+    ):
+        return 0
+    key = desc.num_tokens
+    for field in (desc.num_reqs, desc.uniform_token_count, desc.max_query_len):
+        if field is not None and not 0 < field < 64:
+            return 0
+        key = (key << 6) | (field or 0)
+    return key
+
+
+def validate_resident_graph_config(
+    enabled: bool, dp_size: int, tp_size: int, *, pp_size: int = 1,
+    pcp_size: int = 1, fault_tolerance: bool = False, ubatching: bool = False,
+) -> bool:
+    """All workers join once at startup, including workers with the opt-in off.
+
+    A mismatched opt-in must fail here, before it can change per-step collective
+    participation. The resident twin only supports this frozen DP8/TP2 topology.
+    """
+    world = get_world_group()
+    settings = [int(enabled), dp_size, tp_size, pp_size, pcp_size,
+                int(fault_tolerance), int(ubatching), int(should_skip_dp_coordination())]
+    vote = torch.tensor([settings, [-v for v in settings]], dtype=torch.int32)
+    dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=world.cpu_group)
+    lo, neg_hi = vote.tolist()
+    if lo[0] != -neg_hi[0]:
+        raise RuntimeError("dual33 opt-in differs across workers")
+    supported = lo == [-v for v in neg_hi] and lo[1:] == [8, 2, 1, 1, 0, 0, 0] and world.world_size == 16
+    if lo[0] and not supported:
+        raise RuntimeError("dual33 requires consistent DP8/TP2, PP1/PCP1, no FT/DBO or skipped DP coordination")
+    # The frozen ordinary B arm needs the same common mode/padding agreement.
+    # Other opt-out topologies keep their existing dispatch behavior.
+    return supported
+
+
+def _world_dispatch_values(values: list[int]) -> torch.Tensor:
+    world = get_world_group()
+    votes = torch.zeros(len(values), world.world_size, dtype=torch.int32)
+    votes[:, world.rank_in_group] = torch.tensor(values, dtype=torch.int32)
+    dist.all_reduce(votes, op=dist.ReduceOp.SUM, group=world.cpu_group)
+    return votes
+
+
+def agree_resident_graph(
+    manager: CudaGraphManager | None, desc: BatchExecutionDescriptor,
+    dp_size: int, tp_size: int, *, sync: DPSyncState | None,
+    local_ready: bool,
+) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
+    """Fixed two WORLD collectives after the per-lane DP collective.
+
+    No rank branches on lane residency, graph availability or eager mode before
+    joining. First agree requirements, then verify the exact available ordinary
+    graph and its twin. A missing/different ordinary graph selects common eager
+    padding; a missing twin or cold page selects the common ordinary FULL graph.
+    """
+    assert (dp_size, tp_size, get_world_group().world_size) == (8, 2, 16)
+    uniform = sync.uniform_token_count if sync is not None else desc.uniform_token_count
+    query = sync.max_query_len if sync is not None else desc.max_query_len
+    needs = _world_dispatch_values([
+        desc.cg_mode.value, desc.num_tokens, desc.num_reqs or 0, uniform or 0,
+        query or 0, desc.num_active_loras, desc.num_ubatches,
+        int(local_ready and sync is not None and sync.all_resident),
+        int(sync is not None and sync.skip_drafts),
+    ])
+    width, requests = int(needs[1].max()), int(needs[2].max())
+    uniform = int(needs[3, 0]) if bool(torch.all(needs[3] == needs[3, 0])) and needs[3, 0] > 0 else None
+    query = int(needs[4].max()) if bool(torch.all(needs[4] > 0)) else None
+    loras, ubatches = int(needs[5].max()), int(needs[6].max())
+    full_allowed = bool(torch.all(needs[0] == CUDAGraphMode.FULL.value)) and bool(torch.all(needs[5] == loras)) and ubatches == 1
+    eager = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.NONE, num_tokens=width, num_reqs=requests,
+        num_active_loras=desc.num_active_loras, num_ubatches=ubatches,
+    )
+    candidate = eager
+    if full_allowed and manager is not None:
+        candidate = manager.dispatch(requests, width, uniform, num_active_loras=loras, max_query_len=query)
+    twin = replace(candidate, resident_only=True)
+    full_available = (candidate.cg_mode == CUDAGraphMode.FULL and manager is not None
+                      and candidate in manager.graphs and not candidate.resident_only)
+    available = _world_dispatch_values([
+        candidate.cg_mode.value, candidate.num_tokens, candidate.num_reqs or 0,
+        candidate.uniform_token_count or 0, candidate.max_query_len or 0,
+        candidate.num_active_loras, candidate.num_ubatches, int(full_available),
+        int(full_available and _resident_graph_key(candidate) > 0 and twin in manager.graphs),
+    ])
+    exact = bool(torch.all(available[:7] == available[:7, :1]))
+    run_full = full_allowed and exact and bool(torch.all(available[7] == 1))
+    run_resident = run_full and bool(torch.all(needs[7] == 1)) and bool(torch.all(available[8] == 1))
+    result = twin if run_resident else candidate if run_full else eager
+    if width == 0:
+        return result, None
+    return result, DPSyncState(
+        num_tokens_across_dp=torch.full((dp_size,), result.num_tokens, dtype=torch.int32),
+        uniform_token_count=uniform, max_query_len=query,
+        eager=not run_full, num_reqs=requests,
+        skip_drafts=bool(torch.all(needs[8] == 1)),
+        all_resident=bool(torch.all(needs[7] == 1)),
+        world_graph_consensus=True,
+    )
 
 
 def sync_cudagraph_and_dp_padding(
@@ -60,13 +172,14 @@ def sync_cudagraph_and_dp_padding(
     allow_ubatching: bool = False,
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
+    allow_resident: bool = False,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Coordinates the batch descriptor and DP padding across all ranks.
 
     Returns (synced_batch_desc, sync). `sync` is None when no rank has work.
     """
     assert dp_size > 1, "DP size must be greater than 1"
-    tensor = torch.zeros(7, dp_size, dtype=torch.int32, device="cpu")
+    tensor = torch.zeros(8, dp_size, dtype=torch.int32, device="cpu")
     tensor[0][dp_rank] = num_tokens
     tensor[1][dp_rank] = desired_batch_desc.cg_mode.value
     tensor[2][dp_rank] = uniform_token_count or 0  # (0 means None)
@@ -74,7 +187,9 @@ def sync_cudagraph_and_dp_padding(
     tensor[4][dp_rank] = int(allow_ubatching)
     tensor[5][dp_rank] = num_reqs
     tensor[6][dp_rank] = int(allow_skip_drafts)
-    if should_skip_dp_coordination():
+    coordinated = not should_skip_dp_coordination()
+    tensor[7][dp_rank] = int(coordinated and allow_resident)
+    if not coordinated:
         tensor[:] = tensor[:, dp_rank, None].clone()
     else:
         get_dp_group().cpu_all_reduce_(tensor)
@@ -220,6 +335,7 @@ def sync_cudagraph_and_dp_padding(
     num_tokens_across_dp_full[:] = synced_desc.num_tokens
 
     return synced_desc, DPSyncState(
+        all_resident=bool(torch.all(tensor[7] == 1)),
         num_tokens_across_dp=num_tokens_across_dp_full,
         uniform_token_count=synced_uniform_token_count,
         max_query_len=synced_max_query_len,
@@ -243,6 +359,7 @@ def dispatch_cg_and_sync_dp(
     allow_ubatching: bool = False,
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
+    allow_resident: bool = False,
     dp_sync_state: DPSyncState | None = None,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Pick a cudagraph descriptor for this batch, agreeing it across DP ranks.
@@ -290,13 +407,14 @@ def dispatch_cg_and_sync_dp(
         dispatch to reuse. It is None when `dp_size` is 1 or no rank has work.
 
     """
-    reuse_eager = dp_sync_state is not None and dp_sync_state.eager
+    reuse_world = dp_sync_state is not None and dp_sync_state.world_graph_consensus
+    reuse_eager = dp_sync_state is not None and (dp_sync_state.eager or reuse_world)
 
     if need_eager or reuse_eager:
         batch_desc = BatchExecutionDescriptor(
             cg_mode=CUDAGraphMode.NONE,
             num_tokens=num_tokens,
-            num_reqs=num_reqs,
+            num_reqs=dp_sync_state.num_reqs if reuse_world else num_reqs,
             num_active_loras=num_active_loras,
         )
     else:
@@ -341,6 +459,11 @@ def dispatch_cg_and_sync_dp(
             dp_sync_state.uniform_token_count is None
             or uniform_token_count == dp_sync_state.uniform_token_count
         ), "reusing a DP sync taken over a different batch"
+        if reuse_world:
+            # Drafter capture inventories are not part of the target's WORLD
+            # proof. Uniform eager preserves its padding without new collectives
+            # or a rank-local graph/width decision. Scheduler protection stays.
+            return batch_desc, replace(dp_sync_state, eager=True)
         if not dp_sync_state.eager and batch_desc.num_tokens != num_tokens:
             # Capture sizes can differ between managers, so this one may
             # pad further. Every rank pads alike, so report what will run.
@@ -366,4 +489,5 @@ def dispatch_cg_and_sync_dp(
         allow_ubatching=allow_ubatching,
         uniform_decode=uniform_decode,
         allow_skip_drafts=allow_skip_drafts,
+        allow_resident=allow_resident,
     )

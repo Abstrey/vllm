@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
+import time
+import os
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -10,6 +12,8 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import (
     BlockHashWithGroupId,
+    get_block_hash,
+    get_group_id,
     KVCacheBlock,
     KVCacheBlockCopy,
 )
@@ -140,6 +144,15 @@ class HiSparseCoordinator:
                 self.host_manager = manager
                 manager.coordinator = self
                 manager.bind_host_pool(num_host_blocks)
+        # Non-HiSparse groups (Indexer on GLM) sharing the device pool.
+        self._index_groups = {
+            i for i, m in enumerate(managers)
+            if self.host_manager is not None
+            and self.resident_managers
+            and not isinstance(m, (HiSparseSourceManager, HiSparseResidentManager, HiSparseHotManager))
+            and m.block_pool is self.gpu_pool
+            and m.block_size == self.host_manager.block_size
+        }
         self.transition_watermark = 0
         if self.resident_managers:
             assert self.host_manager is not None
@@ -288,6 +301,54 @@ class HiSparseCoordinator:
             return
         host_indices = list(copies)
         adopted: list[KVCacheBlock] = []
+        # Fast path for fresh rows. All indices come from enumerate(host_blocks)
+        # in increasing order. Missing hash hits stay absent, even inside a row.
+        # Validate every group before the first write. Existing page mappings
+        # and pending changes must go through the regular per-group filter.
+        managers = self.resident_managers
+        width = len(managers)
+        last = host_indices[-1]
+        if (
+            width
+            and not state.pending_pages
+            and len({id(m) for m in managers}) == width
+            and all(len(blocks) == width for blocks in copies.values())
+        ):
+            for manager in managers:
+                if type(manager) is not HiSparseResidentManager:
+                    break
+                row = manager.req_to_blocks.get(request_id, ())
+                if last >= len(row) or manager.residency_changes.get(request_id):
+                    break
+                null = manager._null_block
+                if not null.is_null or any(row[i] is not null for i in host_indices):
+                    break
+            else:
+                # Without observers, touching in page order has the same effect
+                # (remove from the queue on the first pin, count every lease).
+                # Preserve the original observed order for metrics or subclasses.
+                pool = self.gpu_pool
+                from vllm.v1.core.kv_cache_utils import FreeKVCacheBlockQueue
+                fast_touch = (type(pool) is BlockPool and not pool.metrics_collector
+                              and type(pool.free_block_queue) is FreeKVCacheBlockQueue
+                              and len(host_indices) >= 128)
+                # Do not retry via fallback once a change has been recorded.
+                from operator import itemgetter
+                for pos, manager in enumerate(managers):
+                    column = list(map(itemgetter(pos), copies.values()))
+                    changes = manager.residency_changes.setdefault(request_id, {})
+                    changes.update(zip(host_indices, column, strict=True))
+                    if not fast_touch:
+                        adopted.extend(column)
+                state.pinned_clean.update(host_indices)
+                if state.synced_pages:
+                    state.stale_pages.update(i for i in host_indices if i < state.synced_pages)
+                if fast_touch:
+                    _touch_pages(pool, copies.values())
+                else:
+                    pool.touch(adopted)
+                return
+
         for manager, column in zip(self.resident_managers, zip(*copies.values())):
             for host_idx, block in manager.adopt_resident_pages(
                 request_id, host_indices, column
@@ -430,6 +491,12 @@ class HiSparseCoordinator:
         page_indices: Iterable[int],
     ) -> None:
         """Release the pages' resident blocks to the pool, in the given order."""
+        if (isinstance(page_indices, list) and len(page_indices) >= 128
+                and type(self.gpu_pool) is BlockPool):
+            from vllm.v1.core.kv_cache_utils import FreeKVCacheBlockQueue
+            if type(self.gpu_pool.free_block_queue) is FreeKVCacheBlockQueue:
+                _unpin_batch(self, request_id, state, page_indices)
+                return
         owners = self._owners
         unpinned: list[int] = []
         released: list[KVCacheBlock] = []
@@ -560,6 +627,8 @@ class HiSparseCoordinator:
         if not self.resident_managers:
             return
         for request_id, num_tokens in requests:
+            if self.waiting_for_restore(request_id):
+                raise RuntimeError("Unsafe forward before restore acknowledgement")
             self.plan_prefix_materialization(
                 request_id, max(0, num_tokens - self.num_reprefillable_tokens)
             )
@@ -684,12 +753,27 @@ class HiSparseCoordinator:
         if num_pages > 0:
             self._import_reservations[request_id] = num_pages
 
+    def _stage_mark(self, phase, t0, num):
+        if not hasattr(self, "_fence_log"):
+            self._fence_log = open(f"/work/fence-{os.getpid()}-{time.time_ns()}.csv", "x", buffering=1)
+            self._fence_log.write("phase,start_ns,end_ns,pages\n")
+        self._fence_log.write(f"{phase},{t0},{time.time_ns()},{num}\n")
+
+    def waiting_for_restore(self, request_id):
+        state = self.request_states.get(request_id)
+        return state is not None and any(
+            self.pending_spills[i].restore for i in state.pending_pages.values()
+        )
+
     def finish_host_import(
         self, request_id: str, *, failed: bool, restore: bool = True
     ) -> None:
         num_tokens = self._pending_imports.pop(request_id, None)
         if num_tokens is not None and not failed:
+            t0 = time.time_ns()
             self.complete_host_import(request_id, num_tokens, restore=restore)
+            st = self.request_states.get(request_id)
+            self._stage_mark("import", t0, len(st.pending_pages) if st else 0)
 
     def complete_host_import(
         self, request_id: str, num_computed_tokens: int, *, restore: bool = True
@@ -725,9 +809,8 @@ class HiSparseCoordinator:
         pages too, so decode reads them like a locally computed prefix. They are
         clean copies of durable host pages: the residency policy unpins them.
 
-        Promotion takes only blocks that hold no cached prefix: a host prefix
-        hit also needs its prefix-cached indexer blocks, and a promoted page
-        costs one block per resident group.
+        Prefer uncached blocks. Only extend through the eviction queue for
+        a complete restore, and never sacrifice a joint host/indexer hit.
         """
         assert self.host_manager is not None
         num_managers = len(self.resident_managers)
@@ -741,20 +824,41 @@ class HiSparseCoordinator:
             for page_idx in range(num_pages)
             if not host_blocks[page_idx].is_null and page_idx not in state.pending_pages
         ]
-        columns = [
-            manager.get_residency_pages(request_id, candidates)
-            for manager in self.resident_managers
-        ]
-        pages = [
-            page_idx
-            for page_idx, blocks in zip(candidates, zip(*columns))
-            if all(block.is_null for block in blocks)
-        ]
-        spare = min(
-            self.gpu_pool.get_num_free_blocks() - self.transition_watermark,
-            self.gpu_pool.get_num_uncached_free_blocks(len(pages) * num_managers),
-        )
+        # A non-null first group proves this page cannot be promoted.
+        # All remaining groups must agree before we allocate a missing page.
+        leader, *others = self.resident_managers
+        first = leader.get_residency_pages(request_id, candidates)
+        missing = [i for i, b in zip(candidates, first) if b.is_null]
+        if not missing:
+            return []
+        if others:
+            columns = [m.get_residency_pages(request_id, missing) for m in others]
+            pages = [
+                i for i, blocks in zip(missing, zip(*columns))
+                if all(b.is_null for b in blocks)
+            ]
+        else:
+            pages = missing
+        pool = self.gpu_pool
+        free = pool.get_num_free_blocks()
+        limit = free - self.transition_watermark
+        need = len(pages) * num_managers
+        plain = pool.get_num_uncached_free_blocks(need)
+        spare = min(limit, plain)
+        reason, reclaimed = "plain", 0
+        if need > limit:
+            reason = "watermark"
+        elif plain < need:
+            if (len(candidates) != num_pages or len(missing) != len(pages)
+                    or state.pending_pages or not pool.enable_caching):
+                reason = "partial"
+            else:
+                reason, reclaimed = self._check_restore_extension(need)
+                if reason == "complete":
+                    spare = need
         pages = pages[: max(spare, 0) // num_managers]
+        self._promotion_mark(num_pages, len(missing), num_managers, free,
+                             plain, len(pages), reclaimed, reason)
         if not pages:
             return []
         blocks = self.gpu_pool.get_new_blocks(len(pages) * num_managers)
@@ -767,6 +871,48 @@ class HiSparseCoordinator:
             page_idx for page_idx in pages if page_idx < state.synced_pages
         )
         return pages
+
+    def _check_restore_extension(self, need: int) -> tuple[str, int]:
+        # Dry-run the exact FIFO prefix consumed by get_new_blocks. Do not
+        # unlink or modify blocks: normal allocation owns reuse callbacks,
+        # cache eviction and refcounts. The scheduler is the sole writer.
+        assert self.host_manager is not None and self.host_group_id is not None
+        pool = self.gpu_pool
+        host = self.host_manager
+        source = host.block_pool
+        groups = [self.host_group_id]
+        reclaimed = seen = 0
+        for block in itertools.islice(pool.free_block_queue.iter_blocks_after(None), need):
+            seen += 1
+            if block.ref_cnt or block.is_null or block.block_id in self._owners:
+                return "owned", 0
+            key = block.block_hash
+            if key is None:
+                continue
+            if (get_group_id(key) not in self._index_groups
+                    or block.block_id in pool.cached_block_hashes_by_block
+                    or not block.block_hash_num_tokens
+                    or block.block_hash_num_tokens % host.block_size):
+                return "protected", 0
+            if source.get_cached_block(get_block_hash(key), groups) is not None:
+                return "host_hit", 0
+            reclaimed += 1
+        if seen != need:
+            return "short", 0
+        return "complete", reclaimed
+
+    def _promotion_mark(self, pages, missing, groups, free, plain, selected, reclaimed, reason):
+        if not hasattr(self, "_promotion_log"):
+            self._promotion_log = open(
+                f"/work/promotion-{os.getpid()}-{time.time_ns()}.csv", "x", buffering=1
+            )
+            self._promotion_log.write(
+                "ns,pages,missing,groups,free,watermark,plain,selected,reclaimed,reason\n"
+            )
+        self._promotion_log.write(
+            f"{time.time_ns()},{pages},{missing},{groups},{free},{self.transition_watermark},"
+            f"{plain},{selected},{reclaimed},{reason}\n"
+        )
 
     def _plan_page_transfers(
         self,
@@ -888,6 +1034,8 @@ class HiSparseCoordinator:
     def all_context_pages_resident(
         self,
         requests: Iterable[tuple[str, int, int]],
+        *,
+        full_rows=None,
     ) -> bool:
         """Return whether every scheduled request can read only resident KV."""
         if not self.resident_managers:
@@ -897,11 +1045,26 @@ class HiSparseCoordinator:
             num_pages = cdiv(
                 num_computed_tokens + num_scheduled_tokens, first.block_size
             )
-            if len(first.req_to_blocks.get(request_id, ())) < num_pages:
+            if self.waiting_for_restore(request_id) or any(
+                len(m.req_to_blocks.get(request_id, ())) < num_pages
+                or (num_pages and m.get_resident_page(request_id, num_pages - 1) is None)
+                for m in self.resident_managers
+            ):
                 return False
             if request_id in self._resident_requests:
                 continue
-            if any(
+            state = self.request_states.get(request_id)
+            capture = (full_rows is not None and state is not None and
+                       not state.stale_pages and state.synced_pages == 0)
+            if capture:
+                rows = []
+                for manager in self.resident_managers:
+                    row = manager.get_residency_row(request_id)
+                    if any(b.is_null for b in row):
+                        return False
+                    rows.append([b.block_id for b in row])
+                full_rows[request_id] = tuple(rows)
+            elif any(
                 block.is_null
                 for manager in self.resident_managers
                 for block in manager.get_residency_row(request_id)
@@ -910,8 +1073,18 @@ class HiSparseCoordinator:
             self._resident_requests.add(request_id)
         return True
 
+    def prepare_residency(self, scheduled_requests):
+        # Both consumers run back-to-back on the same scheduler thread.
+        # Keep no cache across invocations, even on early exit or errors.
+        rows = {}
+        resident = self.all_context_pages_resident(scheduled_requests, full_rows=rows)
+        updates = self.take_residency_updates(
+            (r[0] for r in scheduled_requests), full_rows=rows
+        )
+        return resident, updates
+
     def take_residency_updates(
-        self, request_ids: Iterable[str]
+        self, request_ids: Iterable[str], *, full_rows=None
     ) -> dict[str, SparseKVResidencyUpdate]:
         """Resident block ids the worker lacks for the scheduled requests:
         stale pages plus pages appended since the last update.
@@ -928,6 +1101,12 @@ class HiSparseCoordinator:
             num_pages = len(first.req_to_blocks.get(request_id, ()))
             start = state.synced_pages
             if not state.stale_pages and start >= num_pages:
+                continue
+            if full_rows and request_id in full_rows and not start and not state.stale_pages:
+                updates[request_id] = SparseKVResidencyUpdate(
+                    pages=list(range(num_pages)), block_ids=full_rows[request_id]
+                )
+                state.synced_pages = num_pages
                 continue
             stale_pages = sorted(state.stale_pages)
             block_ids: list[list[int]] = []
@@ -983,11 +1162,15 @@ class HiSparseCoordinator:
         for spill_id, count in enqueued_counts.items():
             pending = self.pending_spills.get(spill_id)
             if pending is not None and pending.expected_worker_completions == 0:
+                if pending.restore and count != 2:
+                    raise RuntimeError(f"Restore enqueue requires TP2; got {count}")
                 pending.expected_worker_completions = count
         for spill_id, count in completed_counts.items():
             pending = self.pending_spills.get(spill_id)
             if pending is not None:
                 pending.worker_completions += count
+                if pending.restore and pending.worker_completions > 2:
+                    raise RuntimeError("Excess restore completions")
 
         self._apply_enqueued_spills()
         self._complete_host_writes()
@@ -1017,6 +1200,7 @@ class HiSparseCoordinator:
             and pending.expected_worker_completions
             and pending.worker_completions >= pending.expected_worker_completions
         ]
+        t0 = time.time_ns() if completed else 0
         completed_request_ids: dict[str, None] = {}
         clean_runs: list[tuple[str, list[int]]] = []
         for pending in completed:
@@ -1050,6 +1234,9 @@ class HiSparseCoordinator:
                 state.ready_prefix_pages += 1
             self._publish_host_blocks_if_ready(request_id)
 
+        if completed and any(item.restore for item in completed):
+            self._stage_mark("ack", t0, sum(item.restore for item in completed))
+
     def _publish_detached_blocks(self, state: _HiSparseRequestState) -> None:
         publication = state.publication
         if publication is None or state.pending_pages:
@@ -1079,6 +1266,7 @@ class HiSparseCoordinator:
         self._pending_imports.pop(request_id, None)
         self._import_pages.pop(request_id, None)
         self._set_import_reservation(request_id, 0)
+        t0 = time.time_ns()
         state = self.request_states.pop(request_id, None)
         if state is None:
             return
@@ -1105,6 +1293,65 @@ class HiSparseCoordinator:
         rows = [
             manager.get_residency_row(request_id) for manager in self.resident_managers
         ]
+        # Fully populated rows have a common release order. Validate the
+        # entire selection first. Sparse or inconsistent rows use the old path.
+        if state.unpinned_pages and rows and all(len(r) == len(rows[0]) for r in rows):
+            n = len(rows[0])
+            indices = [
+                i for i in reversed(range(n))
+                if i in state.unpinned_pages
+                or (i in state.valid_pages and i not in state.pending_pages)
+            ]
+            # For an exclusive map, prove the entire reverse map is
+            # covered before clearing it. Otherwise use the multi-owner path.
+            if (len(indices) > 1 and type(self.gpu_pool) is BlockPool
+                    and len(self._owners) == len(state.unpinned_pages) * len(rows)
+                    and _release_private(self, request_id, state, rows, indices)):
+                _drop_released_rows(self.resident_managers, request_id, rows, indices)
+                self._stage_mark("free_fast" if not self.request_states else "free_fast_peer", t0, n)
+                return
+            if all(not row[i].is_null for i in indices for row in rows):
+                owners = self._owners
+                reclaim: list[KVCacheBlock] = []
+                unpin: list[KVCacheBlock] = []
+                for i in indices:
+                    if i not in state.unpinned_pages:
+                        pinned = [row[i] for row in rows]
+                        unpin.extend(pinned)
+                        reclaim.extend(pinned)
+                        continue
+                    owner = (request_id, i)
+                    # Cache only equal owner lists within this page. A reused
+                    # physical block always reads the current dictionary again.
+                    previous = None
+                    remaining = ()
+                    for row in rows:
+                        block = row[i]
+                        bid = block.block_id
+                        current = owners.get(bid)
+                        if current:
+                            if len(current) == 1:
+                                if current[0] == owner:
+                                    del owners[bid]
+                            else:
+                                if current != previous:
+                                    previous = current
+                                    remaining = tuple(o for o in current if o != owner)
+                                if not remaining:
+                                    del owners[bid]
+                                elif len(remaining) != len(current):
+                                    owners[bid] = remaining
+                        reclaim.append(block)
+                if unpin:
+                    self.gpu_pool.unpin_blocks(unpin, self._reuse_watcher)
+                if reclaim:
+                    self.gpu_pool.deprioritize_blocks(
+                        (b for b in reclaim if b.block_id not in owners)
+                        if owners else reclaim
+                    )
+                _drop_released_rows(self.resident_managers, request_id, rows, indices)
+                self._stage_mark("free", t0, n)
+                return
         released: list[KVCacheBlock] = []
         reclaimable: list[KVCacheBlock] = []
         dropped: list[list[int]] = [[] for _ in rows]
@@ -1133,6 +1380,7 @@ class HiSparseCoordinator:
             )
         for manager, row_dropped in zip(self.resident_managers, dropped):
             manager.drop_resident_pages(request_id, row_dropped)
+        self._stage_mark("free", t0, max(map(len, rows), default=0))
 
 
 def get_hisparse_coordinator(
@@ -1168,3 +1416,148 @@ def get_hisparse_coordinator(
         raise ValueError("No HiSparse cache group is configured.")
     kv_cache_manager.reclaim_blocks = coordinator.try_preallocate_hot
     return coordinator
+
+def _deprioritize_runs(pool, blocks):
+    # Caller validated unique physical blocks before modifying ownership.
+    from vllm.v1.core.kv_cache_utils import FreeKVCacheBlockQueue
+    if type(pool) is not BlockPool or type(pool.free_block_queue) is not FreeKVCacheBlockQueue:
+        pool.deprioritize_blocks(blocks)
+        return
+    q = pool.free_block_queue
+    tail = q.fake_free_list_tail
+    cached = q._cached_head
+    first = last = None
+    runs = []
+    for block in blocks:
+        if block.ref_cnt or block.prev_free_block is None:
+            continue
+        if last is None:
+            first = block
+        elif last.next_free_block is not block or block is cached:
+            runs.append((first, last))
+            first = block
+        last = block
+    if last is None:
+        return
+    runs.append((first, last))
+    # Split at the initial cached boundary, even if a run straddles it.
+    # A new boundary can only be the first block of another intact run.
+    for first, last in runs:
+        prev = first.prev_free_block
+        nxt = last.next_free_block
+        prev.next_free_block = nxt
+        nxt.prev_free_block = prev
+        if first is cached:
+            cached = nxt if nxt is not tail else None
+    q._cached_head = cached
+    target = tail if cached is None else cached
+    prev = target.prev_free_block
+    for first, last in runs:
+        prev.next_free_block = first
+        first.prev_free_block = prev
+        prev = last
+    prev.next_free_block = target
+    target.prev_free_block = prev
+
+
+def _release_private(co, rid, state, rows, indices):
+    from operator import itemgetter
+    owners = co._owners
+    # Shared prefixes commonly fail at the head. Reject before transposition.
+    first = indices[-1]
+    if (first in state.unpinned_pages
+            and owners.get(rows[0][first].block_id) != ((rid, first),)):
+        return False
+    select = itemgetter(*indices)
+    unpin = []
+    reclaim = []
+    seen = set()
+    covered = 0
+    for i, column in zip(indices, zip(*map(select, rows))):
+        if i in state.unpinned_pages:
+            expected = ((rid, i),)
+            for block in column:
+                if block.is_null or owners.get(block.block_id) != expected:
+                    return False
+                seen.add(block.block_id)
+            covered += len(column)
+        else:
+            for block in column:
+                if block.is_null:
+                    return False
+                seen.add(block.block_id)
+            unpin.extend(column)
+        reclaim.extend(column)
+    if len(seen) != len(reclaim) or covered != len(owners):
+        return False
+    owners.clear()
+    if unpin:
+        co.gpu_pool.unpin_blocks(unpin, co._reuse_watcher)
+    if owners:
+        co.gpu_pool.deprioritize_blocks(b for b in reclaim if b.block_id not in owners)
+    else:
+        _deprioritize_runs(co.gpu_pool, reclaim)
+    return True
+
+
+def _drop_released_rows(managers, rid, rows, indices):
+    # free() is terminal. Materialize only the rows whose released pages
+    # are a contiguous prefix. Keep absolute page numbers and every tail
+    # mapping, including overrides. Do not edit any previously handed-out row.
+    n = len(indices)
+    if (n and indices[0] == n - 1 and indices[-1] == 0
+            and all(type(m) is HiSparseResidentManager for m in managers)):
+        # indices is a strictly descending subset of range(row_length).
+        for m, row in zip(managers, rows, strict=True):
+            m.req_to_blocks[rid] = [m._null_block] * n + row[n:]
+            m.residency_changes.pop(rid, None)
+        return
+    for m in managers:
+        m.drop_resident_pages(rid, indices)
+
+
+def _touch_pages(pool, pages):
+    q = pool.free_block_queue
+    tail = q.fake_free_list_tail
+    for blocks in pages:
+        for block in blocks:
+            if block.is_null:
+                continue
+            if not block.ref_cnt:
+                before, after = block.prev_free_block, block.next_free_block
+                if before is None or after is None:
+                    raise RuntimeError(f"remove() called on an invalid block: {block}")
+                before.next_free_block = after
+                after.prev_free_block = before
+                if block is q._cached_head:
+                    q._cached_head = None if after is tail else after
+                block.prev_free_block = block.next_free_block = None
+                q.num_free_blocks -= 1
+            block.ref_cnt += 1
+
+
+def _unpin_batch(co, rid, state, page_indices):
+    # Same order as _unpin_pages + BlockPool.unpin_blocks. The stock pool
+    # has no callback on unpin. Reuse notification still occurs on eviction.
+    pool = co.gpu_pool
+    watchers = pool._reuse_watchers
+    watcher = co._reuse_watcher
+    owners = co._owners
+    released = []
+    unpinned = []
+    for page, blocks in co._iter_unpinnable_pages(rid, state, page_indices):
+        single = ((rid, page),)
+        for block in blocks:
+            bid = block.block_id
+            current = owners.get(bid)
+            owners[bid] = single if current is None else current + single
+            assert block.ref_cnt > 0 and not block.is_null
+            block.ref_cnt -= 1
+            watchers[bid] = watcher
+            if block.ref_cnt == 0:
+                released.append(block)
+        unpinned.append(page)
+    state.pinned_clean.difference_update(unpinned)
+    state.unpinned_pages.update(unpinned)
+    if released:
+        pool.free_block_queue.append_n(released)

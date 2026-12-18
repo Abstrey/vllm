@@ -195,10 +195,7 @@ class HiSparseConnectorScheduler:
             host_block_copies,
             tuple(source_block_ids),
             row_mirrors,
-            self.coordinator.all_context_pages_resident(scheduled_requests),
-            self.coordinator.take_residency_updates(
-                scheduler_output.num_scheduled_tokens
-            ),
+            *self.coordinator.prepare_residency(scheduled_requests),
         )
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:

@@ -18,11 +18,14 @@ instead of embedding feature-specific logic directly.
 
 import functools
 import gc
+import json
+import os
 import time
 from collections.abc import Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from copy import deepcopy
 from dataclasses import replace
+from pathlib import Path
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -49,9 +52,10 @@ from vllm.distributed.aux_output_connector.worker import (
 from vllm.distributed.parallel_state import (
     get_dcp_group,
     get_pp_group,
+    get_tp_group,
     single_pp_stage,
 )
-from vllm.forward_context import BatchDescriptor, set_forward_context
+from vllm.forward_context import BatchDescriptor, get_forward_context, set_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 from vllm.model_executor.layers.mamba.checkpoint import (
@@ -125,13 +129,18 @@ from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
     ModelCudaGraphManager,
+    dual33_audit_enabled,
+    dual33_enabled,
     has_compiled_submodule,
     make_cudagraph_stats,
 )
 from vllm.v1.worker.gpu.cudagraph_utils import (
     profile_cudagraph_memory as _profile_cudagraph_memory,
 )
-from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
+from vllm.v1.worker.gpu.dp_utils import (
+    DPSyncState, agree_resident_graph, dispatch_cg_and_sync_dp,
+    validate_resident_graph_config,
+)
 from vllm.v1.worker.gpu.ec_connector import get_ec_connector
 from vllm.v1.worker.gpu.eplb_utils import EPLBController, step_eplb_after
 from vllm.v1.worker.gpu.input_batch import (
@@ -209,6 +218,192 @@ from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 logger = init_logger(__name__)
 
 
+def _allow_resident_graph(output, dummy_run, is_profile, max_query_len):
+    if is_profile:
+        return False
+    if dummy_run:
+        # No client KV or output for these DP padding rows.
+        return True
+    if not max_query_len or max_query_len > 6 or output.skip_drafts:
+        return False
+    from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSparseConnectorMetadata
+    metadata = output.kv_connector_metadata
+    found = [m for m in getattr(metadata, "metadata", (metadata,))
+             if isinstance(m, HiSparseConnectorMetadata)]
+    if len(found) != 1:
+        return False
+    meta = found[0]
+    return (meta.all_context_pages_resident is True
+            and meta.row_mirrors.keys() == output.num_scheduled_tokens.keys()
+            and not (meta.command and any(t.restore for t in meta.command.page_transfers)))
+
+
+_DUAL33_ROUTES = ("fused", "follower_prefetch", "paged_resident", "paged_legacy")
+_DUAL33_ITERATION_ANCHOR = "first-fixed-world-target-v1"
+
+
+def _advance_dual33_dispatch(runner):
+    # Called only after the target's fixed WORLD dispatch, including before a
+    # window and on zero/profile calls. Local START polling never resets it.
+    if not dual33_audit_enabled():
+        return None
+    iteration = getattr(runner, "_dual33_dispatch_next_iteration", 0)
+    runner._dual33_dispatch_iteration = iteration
+    runner._dual33_dispatch_next_iteration = iteration + 1
+    return iteration
+
+
+def _disable_dual33_dispatch(runner, error):
+    runner._dual33_dispatch_disabled = True
+    logger.warning("dual33 audit disabled on dp=%s after diagnostic I/O failure: %s", runner.dp_rank, error)
+    sink = getattr(runner, "_dual33_dispatch_log", None)
+    if sink is not None:
+        try:
+            sink.close()
+        except OSError:
+            pass
+
+
+def _emit_dual33_dispatch(runner, records):
+    window = runner._dual33_dispatch_window
+    # Serialization and diagnostic validation must not be swallowed as I/O.
+    rows = "".join(json.dumps({**window["identity"], **r}, sort_keys=True) + "\n" for r in records)
+    try:
+        sink = getattr(runner, "_dual33_dispatch_log", None)
+        if sink is None:
+            rank = f"dp{runner.dp_rank}-tp{get_tp_group().rank_in_group}"
+            path = window["directory"] / f"dual33-{window['identity']['window_id']}-{rank}.jsonl"
+            sink = runner._dual33_dispatch_log = open(path, "x", buffering=65536)
+        sink.write(rows)
+        sink.flush()
+    except OSError as error:
+        _disable_dual33_dispatch(runner, error)
+
+
+def _flush_dual33_dispatch(runner):
+    if not dual33_audit_enabled() or getattr(runner, "_dual33_dispatch_disabled", False):
+        return
+    pending = getattr(runner, "_dual33_dispatch_pending", [])
+    if not pending:
+        return
+    batch = dict(kind="batch", first_seq=pending[0]["seq"], last_seq=pending[-1]["seq"],
+                 steps=len(pending), dummy_steps=sum(r["dummy"] for r in pending),
+                 tokens=sum(r["tokens"] for r in pending),
+                 routes={k: sum(r["routes"][k] for r in pending) for k in _DUAL33_ROUTES})
+    _emit_dual33_dispatch(runner, [*pending, batch])
+    pending.clear()
+
+
+def _commit_dual33_dispatch(runner):
+    window = runner._dual33_dispatch_window
+    identity = window["identity"]
+    rank = f"dp{identity['dp']}-tp{identity['tp']}"
+    path = window["directory"] / f"dual33-complete-{identity['window_id']}-{rank}.json"
+    tmp = path.with_suffix(".tmp")
+    record = json.dumps({**identity, "steps": window["seq"], "io_ok": True,
+                        "iteration_anchor": _DUAL33_ITERATION_ANCHOR,
+                        "first_iteration": window["first_iteration"],
+                        "end_iteration": runner._dual33_dispatch_iteration}) + "\n"
+    # Publish only after END and receipt writes/close have succeeded.
+    try:
+        with open(tmp, "x") as sink:
+            sink.write(record)
+            sink.flush()
+        os.replace(tmp, path)
+    except OSError as error:
+        _disable_dual33_dispatch(runner, error)
+
+
+def _register_dual33_dispatch(runner):
+    # Startup-only enrollment. Formal runs have no audit polling or step I/O.
+    run_id = os.environ.get("VLLM_HISPARSE_DUAL33_RUN_ID")
+    if not run_id or runner.dp_rank < 0:
+        return
+    directory = Path(os.environ.get("VLLM_HISPARSE_DUAL33_AUDIT_DIR", "/work"))
+    pid = os.getpid()
+    rank = f"dp{runner.dp_rank}-tp{get_tp_group().rank_in_group}"
+    record = dict(run_id=run_id, dp=runner.dp_rank, tp=get_tp_group().rank_in_group, pid=pid)
+    try:
+        record["start_ticks"] = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+        with open(directory / f"dual33-worker-{rank}.json", "x") as sink:
+            sink.write(json.dumps(record) + "\n")
+    except OSError as error:
+        _disable_dual33_dispatch(runner, error)
+
+
+def _poll_dual33_dispatch(runner):
+    if not dual33_audit_enabled() or getattr(runner, "_dual33_dispatch_disabled", False):
+        return
+    directory = Path(os.environ.get("VLLM_HISPARSE_DUAL33_AUDIT_DIR", "/work"))
+    try:
+        raw = (directory / "dual33-control.json").read_text()
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        _disable_dual33_dispatch(runner, error)
+        return
+    control = json.loads(raw)
+    run_id = os.environ.get("VLLM_HISPARSE_DUAL33_RUN_ID")
+    container_id = os.environ.get("VLLM_HISPARSE_DUAL33_CONTAINER_ID")
+    if not container_id:
+        try:
+            container_id = (directory / "container.id").read_text().strip()
+        except OSError as error:
+            _disable_dual33_dispatch(runner, error)
+            return
+    if control.get("run_id") != run_id or control.get("container_id") != container_id:
+        return
+    window_id = control["window_id"]
+    if not window_id or any(not (c.isascii() and (c.isalnum() or c in "-_")) for c in window_id):
+        raise ValueError("invalid dual33 window identity")
+    window = getattr(runner, "_dual33_dispatch_window", None)
+    iteration = getattr(runner, "_dual33_dispatch_iteration", None)
+    if iteration is None:
+        # No absolute anchor: do not claim an acknowledged decision window.
+        return
+    if control["phase"] == "START" and window is None:
+        identity = dict(schema=2, run_id=run_id, container_id=container_id, window_id=window_id,
+                        dp=runner.dp_rank, tp=get_tp_group().rank_in_group)
+        runner._dual33_dispatch_window = dict(identity=identity, directory=directory, active=True, seq=0,
+                                               first_iteration=iteration)
+        runner._dual33_dispatch_pending = []
+        _emit_dual33_dispatch(runner, [dict(kind="START", ns=time.time_ns(), first_iteration=iteration,
+                                          iteration_anchor=_DUAL33_ITERATION_ANCHOR)])
+    elif control["phase"] == "END" and window is not None and window["active"]:
+        if window["identity"]["window_id"] != window_id:
+            return
+        _flush_dual33_dispatch(runner)
+        if not getattr(runner, "_dual33_dispatch_disabled", False):
+            _emit_dual33_dispatch(runner, [dict(kind="END", ns=time.time_ns(), steps=window["seq"],
+                                              end_iteration=iteration, iteration_anchor=_DUAL33_ITERATION_ANCHOR)])
+        if not getattr(runner, "_dual33_dispatch_disabled", False):
+            _commit_dual33_dispatch(runner)
+        window["active"] = False
+    elif control["phase"] not in ("START", "END"):
+        raise ValueError("invalid dual33 boundary phase")
+
+
+def _write_dual33_dispatch(runner, replay, sync, local_ready, source_tokens, dummy, counts, decision_ns=None):
+    if not dual33_audit_enabled() or getattr(runner, "_dual33_dispatch_disabled", False):
+        return
+    window = getattr(runner, "_dual33_dispatch_window", None)
+    if window is None or not window["active"]:
+        return
+    ns = time.time_ns() if decision_ns is None else decision_ns
+    basis = "captured" if replay.cg_mode.name == "FULL" else "executed"
+    routes = {k: counts.get(k, 0) for k in _DUAL33_ROUTES}
+    if any(type(v) is not int or v < 0 for v in routes.values()):
+        raise TypeError("invalid dual33 route count")
+    runner._dual33_dispatch_pending.append(dict(kind="step", seq=window["seq"],
+        iteration=runner._dual33_dispatch_iteration, ns=ns,
+        mode=replay.cg_mode.name, width=replay.num_tokens, dummy=int(dummy), tokens=source_tokens,
+        local_ready=int(local_ready), agreed_ready=int(sync is not None and sync.all_resident),
+        resident=int(replay.resident_only), basis=basis, routes=routes))
+    window["seq"] += 1
+    if len(runner._dual33_dispatch_pending) >= 64:
+        _flush_dual33_dispatch(runner)
+
+
 class GPUModelRunner(LoRAModelRunnerMixin):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
@@ -220,6 +415,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.parallel_config = vllm_config.parallel_config
         self.scheduler_config = vllm_config.scheduler_config
         self.speculative_config = vllm_config.speculative_config
+        self._dual33_resident_enabled = dual33_enabled()
+        self._dual33_world_consensus = validate_resident_graph_config(
+            self._dual33_resident_enabled, self.parallel_config.data_parallel_size,
+            self.parallel_config.tensor_parallel_size,
+            pp_size=self.parallel_config.pipeline_parallel_size,
+            pcp_size=getattr(self.parallel_config, "prefill_context_parallel_size", 1),
+            fault_tolerance=self.parallel_config.enable_fault_tolerance,
+            ubatching=getattr(self.parallel_config, "enable_dbo", False),
+        )
+        _register_dual33_dispatch(self)
         self._draft_workspace_lane = int(
             self.speculative_config is not None
             and self.speculative_config.uses_separate_workspace_lane
@@ -1905,7 +2110,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Get batch descriptor and sync across DP ranks.
         num_reqs = len(scheduler_output.num_scheduled_tokens)
         num_toks = scheduler_output.total_num_scheduled_tokens
-        max_query_len: int | None = max(scheduler_output.num_scheduled_tokens.values())
+        max_query_len: int | None = max(scheduler_output.num_scheduled_tokens.values(), default=0)
         batch_req_state, uniform_tok_count = self.gather_batch_req_state(
             scheduler_output, dummy_run
         )
@@ -1934,6 +2139,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
+        local_resident_ready = _allow_resident_graph(scheduler_output, dummy_run, is_profile, max_query_len)
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -1950,7 +2156,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
+            allow_resident=local_resident_ready,
         )
+        replay = batch_desc
+        audit = dual33_audit_enabled() and self.dp_rank >= 0 and self._dual33_world_consensus
+        if self._dual33_world_consensus:
+            # Empty scheduling calls return above; their active-wave dummy calls
+            # join here exactly once, as do NONE and locally nonresident workers.
+            replay, dp_sync_state = agree_resident_graph(
+                self.cudagraph_manager, batch_desc, self.dp_size,
+                self.parallel_config.tensor_parallel_size,
+                sync=dp_sync_state, local_ready=local_resident_ready and self._dual33_resident_enabled,
+            )
+            if audit:
+                _advance_dual33_dispatch(self)
+                audit = not is_profile
+            batch_desc = replace(replay, resident_only=False)
 
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.
@@ -2176,6 +2397,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.step_timing.forward_start()
 
         # Run model.
+        if audit:
+            _poll_dual33_dispatch(self)
+            audit_ns = time.time_ns()
+        route_counts = {}
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
             # Use explicit cudagraph replay for FULL mode.
             # NOTE(woosuk): Here, we don't need to pass the input tensors,
@@ -2184,7 +2409,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector.pre_forward(
                 scheduler_output, input_batch, attn_metadata=attn_metadata
             )
-            model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
+            model_output = self.cudagraph_manager.run_fullgraph(replay)
+            if audit:
+                route_counts = getattr(self.cudagraph_manager, "_dual33_captured_routes", {}).get(replay, {})
+            if not dummy_run and self.dp_rank >= 0:
+                tally = getattr(self, "_dual33_steps", None)
+                if tally is None:
+                    self._dual33_steps = tally = [0, 0]
+                tally[int(replay.resident_only)] += 1
+                n = sum(tally)
+                if n in (1, 16, 64) or n % 1024 == 0 or (replay.resident_only and tally[1] == 1):
+                    logger.info("dual33 dp=%s normal=%s resident=%s last_width=%s", self.dp_rank, *tally, replay.num_tokens)
         else:
             # For piecewise and eager mode, just call model().
             batch_descriptor = BatchDescriptor(
@@ -2205,6 +2440,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 skip_compiled=skip_compiled,
                 is_padding=input_batch.is_padding,
             ):
+                if audit:
+                    get_forward_context()._dual33_route_counts = route_counts
                 self.kv_connector.pre_forward(
                     scheduler_output, input_batch, attn_metadata=attn_metadata
                 )
@@ -2226,6 +2463,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     model_output = self.model(**model_inputs)
 
         self.kv_connector.finish_forward()
+        if audit:
+            _write_dual33_dispatch(self, replay, dp_sync_state, local_resident_ready, num_toks,
+                                   dummy_run, route_counts, decision_ns=audit_ns)
 
         if self.is_last_pp_rank:
             if self.use_aux_hidden_state_outputs:
@@ -2566,6 +2806,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def shutdown(self) -> None:
         """Release GPU tensors (model weights, KV caches, workspace) so that
         memory is reclaimable when running in the same process."""
+        if dual33_audit_enabled():
+            _flush_dual33_dispatch(self)
         if self.eplb_state is not None:
             self.eplb_state.stop_async_loop()
         torch.accelerator.synchronize()

@@ -417,6 +417,14 @@ class Scheduler(SchedulerInterface):
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
 
+        # A5 test overlay. Keep finished_recving for cancellation and accounting.
+        self._restore_gate = None
+        if self.kv_cache_config.hisparse_host_num_blocks is not None:
+            from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
+            assert self.parallel_config.tensor_parallel_size == 2
+            self._restore_gate = get_hisparse_coordinator(self.kv_cache_manager)
+            assert self._restore_gate.resident_managers
+
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         # PP, not with DP, whose busy loop runs a dummy batch on idle steps.
         self.skip_idle_steps = (
@@ -4046,7 +4054,9 @@ class Scheduler(SchedulerInterface):
         if request.num_stale_output_tokens and not request.drop_stale_output:
             return False
         if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
-            return request.request_id in self.finished_recving_kv_req_ids
+            return request.request_id in self.finished_recving_kv_req_ids and (
+                self._restore_gate is None or not self._restore_gate.waiting_for_restore(request.request_id)
+            )
         if request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
             struct_output_req = request.structured_output_request
             grammar = struct_output_req.grammar if struct_output_req else None
@@ -4061,6 +4071,8 @@ class Scheduler(SchedulerInterface):
             request_id = request.request_id
             if request_id not in self.finished_recving_kv_req_ids:
                 logger.debug("%s is still in WAITING_FOR_REMOTE_KVS state.", request_id)
+                return False
+            if self._restore_gate is not None and self._restore_gate.waiting_for_restore(request_id):
                 return False
             # Promote request to waiting or preempted.
             self._update_waiting_for_remote_kv(request)

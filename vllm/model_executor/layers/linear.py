@@ -248,6 +248,9 @@ def apply_flattened(
         if len(x.orig_shape) <= 2:
             return fn(x)
         return fn(x.flatten()).view(*x.orig_shape[:-1], -1)
+    # Backend-specific prepared inputs retain their quantization contract.
+    if not isinstance(x, torch.Tensor):
+        return fn(x)
     if x.ndim <= 2 or not x.is_contiguous():
         return fn(x)
     return fn(x.view(-1, x.shape[-1])).view(*x.shape[:-1], -1)
